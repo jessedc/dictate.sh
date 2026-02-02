@@ -970,6 +970,40 @@ def transcribe(
 
 
 # =============================================================================
+# File Audio Decoding
+# =============================================================================
+
+
+def decode_audio_file(path: str, sample_rate: int = DEFAULT_SAMPLE_RATE) -> np.ndarray:
+    """Decode an audio file to mono int16 PCM using ffmpeg.
+
+    Supports any format ffmpeg can read (wav, mp3, m4a, flac, ogg, etc.).
+    """
+    import subprocess
+
+    cmd = [
+        "ffmpeg",
+        "-i", path,
+        "-f", "s16le",
+        "-acodec", "pcm_s16le",
+        "-ar", str(sample_rate),
+        "-ac", "1",
+        "-loglevel", "error",
+        "pipe:1",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, check=True)
+    except FileNotFoundError:
+        raise RuntimeError(
+            "ffmpeg not found. Install it with: brew install ffmpeg"
+        )
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"ffmpeg failed: {e.stderr.decode().strip()}")
+
+    return np.frombuffer(result.stdout, dtype=np.int16)
+
+
+# =============================================================================
 # Real-time Transcriber
 # =============================================================================
 
@@ -998,6 +1032,7 @@ class RealtimeTranscriber:
             llm_model: Optional[str] = None,
             device: Optional[int] = None,
             no_ui: bool = False,
+            file_path: Optional[str] = None,
     ):
         self.model_path = model_path
         self.language = language
@@ -1010,6 +1045,7 @@ class RealtimeTranscriber:
         self.llm_model_name = llm_model or DEFAULT_LLM_MODEL
         self.device = device
         self.no_ui = no_ui
+        self.file_path = file_path
 
         self.sample_rate = DEFAULT_SAMPLE_RATE
         # Bound RAM and latency by limiting the rolling window.
@@ -1333,6 +1369,128 @@ class RealtimeTranscriber:
         self.last_transcribed_sample = self.total_samples_written
         self.turn_complete = False
 
+    def _split_on_silence(
+            self,
+            pcm: np.ndarray,
+            min_silence_ms: int = 500,
+    ) -> List[Tuple[int, int]]:
+        """Split audio into speech segments using VAD.
+
+        Returns a list of (start_sample, end_sample) tuples.
+        """
+        vad = webrtcvad.Vad(self.vad_mode)
+        frame_samples = int(self.sample_rate * self.vad_frame_ms / 1000)
+        silence_threshold = int(math.ceil(min_silence_ms / self.vad_frame_ms))
+
+        segments = []
+        speech_start = None
+        silence_count = 0
+
+        for i in range(0, len(pcm) - frame_samples + 1, frame_samples):
+            frame = pcm[i : i + frame_samples]
+            is_speech = vad.is_speech(frame.tobytes(), self.sample_rate)
+
+            if is_speech:
+                if speech_start is None:
+                    speech_start = i
+                silence_count = 0
+            elif speech_start is not None:
+                silence_count += 1
+                if silence_count >= silence_threshold:
+                    end = i - (silence_threshold - 1) * frame_samples
+                    segments.append((speech_start, end))
+                    speech_start = None
+                    silence_count = 0
+
+        # Capture trailing speech.
+        if speech_start is not None:
+            segments.append((speech_start, len(pcm)))
+
+        return segments
+
+    async def _transcribe_file(self):
+        """Transcribe a file directly: decode, split on silence, transcribe each segment once."""
+        self.ui_status = "Decoding file"
+        self._update_ui(force=True)
+        self._log_info("Decoding audio file...")
+
+        pcm = await asyncio.to_thread(
+            decode_audio_file, self.file_path, self.sample_rate
+        )
+        duration = len(pcm) / self.sample_rate
+        self._log_info("File decoded: %.1fs of audio", duration)
+
+        self.ui_status = "Splitting on silence"
+        self._update_ui(force=True)
+        segments = await asyncio.to_thread(self._split_on_silence, pcm)
+        self._log_info("Found %d speech segments", len(segments))
+
+        if not segments:
+            self._log_info("No speech detected in file.")
+            return
+
+        is_tty = sys.stdout.isatty()
+
+        for i, (start, end) in enumerate(segments):
+            start_sec = start / self.sample_rate
+            end_sec = end / self.sample_rate
+            self.ui_status = f"Transcribing segment {i + 1}/{len(segments)}"
+            self._update_ui(force=True)
+
+            audio_f32 = pcm[start:end].astype(np.float32) / 32768.0
+            text = await asyncio.to_thread(self._transcribe, audio_f32)
+
+            if not text or not self._is_meaningful(text):
+                continue
+
+            # Format timestamp.
+            mins, secs = divmod(int(start_sec), 60)
+            hours, mins = divmod(mins, 60)
+            if hours:
+                ts = f"{hours}:{mins:02d}:{secs:02d}"
+            else:
+                ts = f"{mins}:{secs:02d}"
+
+            # Run optional analysis.
+            analysis = None
+            if self.analyze and self.llm:
+                analysis = await asyncio.to_thread(self._analyze_intent, text)
+
+            # Store for UI.
+            self.ui_history.append((f"[{ts}] {text}", analysis))
+            self._update_ui(force=True)
+
+            # Emit to stdout.
+            if not self.live:
+                if is_tty:
+                    self.console_out.print(
+                        f"[dim][{ts}][/dim] [bold green]>[/bold green] {text}"
+                    )
+                    if analysis:
+                        if analysis["intent"] or analysis["action"]:
+                            self.console_out.print(
+                                f"  [cyan]Intent:[/cyan] {analysis['intent']}"
+                            )
+                            if (
+                                    analysis["entities"]
+                                    and analysis["entities"].lower() != "none"
+                            ):
+                                self.console_out.print(
+                                    f"  [cyan]Entities:[/cyan] {analysis['entities']}"
+                                )
+                            if analysis["action"]:
+                                self.console_out.print(
+                                    f"  [cyan]Action:[/cyan] {analysis['action']}"
+                                )
+                        self.console_out.print()
+                else:
+                    sys.stdout.write(f"[{ts}] {text}\n")
+                    sys.stdout.flush()
+
+        self.ui_status = "Done"
+        self._update_ui(force=True)
+        self._log_info("Transcription complete.")
+
     async def _processor(self):
         """Coordinate capture/VAD/ASR in one loop to avoid races."""
         min_new_samples = int(self.sample_rate * 0.2)
@@ -1495,34 +1653,6 @@ class RealtimeTranscriber:
                 load_llm, self.llm_model_name
             )
 
-        stream_kwargs = {}
-        if self.device is not None:
-            stream_kwargs["device"] = self.device
-        stream = sd.InputStream(
-            samplerate=self.sample_rate,
-            blocksize=self.frame_size,
-            channels=1,
-            dtype="int16",
-            callback=self._audio_callback,
-            **stream_kwargs,
-        )
-
-        # Keep status separate from live transcript output.
-        info = f"Language: {self.language} | VAD: mode {self.vad_mode}, {self.vad_frame_ms}ms"
-        if self.analyze:
-            info += " | Analysis: enabled"
-        self._log_info("Ready - %s", info)
-        self._log_info("Listening... (Ctrl+C to stop)")
-        self.ui_status = "Listening"
-        self._update_ui(force=True)
-
-        stream.start()
-
-        tasks = [
-            asyncio.create_task(self._processor()),
-            asyncio.create_task(self._display()),
-        ]
-
         # Ensure cleanup on Ctrl+C.
         stop_event = asyncio.Event()
 
@@ -1531,37 +1661,77 @@ class RealtimeTranscriber:
                 self._log_info("Stopping...")
                 stop_event.set()
 
-        signal_handler_installed = False
-        try:
-            self.loop.add_signal_handler(signal.SIGINT, signal_handler)
-            signal_handler_installed = True
-        except NotImplementedError:
-            signal_handler_installed = False
+        if self.file_path:
+            # File mode: transcribe directly without real-time pipeline.
+            info = f"Language: {self.language} | VAD: mode {self.vad_mode}, {self.vad_frame_ms}ms"
+            if self.analyze:
+                info += " | Analysis: enabled"
+            self._log_info("Ready - %s", info)
 
-        try:
-            await stop_event.wait()
-        finally:
-            if signal_handler_installed:
+            try:
+                await self._transcribe_file()
+            except KeyboardInterrupt:
+                pass
+        else:
+            # Live mic mode.
+            stream_kwargs = {}
+            if self.device is not None:
+                stream_kwargs["device"] = self.device
+            stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                blocksize=self.frame_size,
+                channels=1,
+                dtype="int16",
+                callback=self._audio_callback,
+                **stream_kwargs,
+            )
+
+            info = f"Language: {self.language} | VAD: mode {self.vad_mode}, {self.vad_frame_ms}ms"
+            if self.analyze:
+                info += " | Analysis: enabled"
+            self._log_info("Ready - %s", info)
+            self._log_info("Listening... (Ctrl+C to stop)")
+            self.ui_status = "Listening"
+            self._update_ui(force=True)
+
+            stream.start()
+
+            tasks = [
+                asyncio.create_task(self._processor()),
+                asyncio.create_task(self._display()),
+            ]
+
+            signal_handler_installed = False
+            try:
+                self.loop.add_signal_handler(signal.SIGINT, signal_handler)
+                signal_handler_installed = True
+            except NotImplementedError:
+                signal_handler_installed = False
+
+            try:
+                await stop_event.wait()
+            finally:
+                if signal_handler_installed:
+                    try:
+                        self.loop.remove_signal_handler(signal.SIGINT)
+                    except Exception:
+                        pass
+
+                for t in tasks:
+                    t.cancel()
+
                 try:
-                    self.loop.remove_signal_handler(signal.SIGINT)
-                except Exception:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True), timeout=2.0
+                    )
+                except asyncio.TimeoutError:
                     pass
 
-            for t in tasks:
-                t.cancel()
-
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks, return_exceptions=True), timeout=2.0
-                )
-            except asyncio.TimeoutError:
-                pass
-
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                pass
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
 
             if self.live:
                 self.live.stop()
@@ -1623,6 +1793,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--list-devices", action="store_true", help="List audio devices"
     )
     parser.add_argument("--device", type=int, default=None, help="Audio input device")
+    parser.add_argument(
+        "--file", type=str, default=None,
+        help="Transcribe an audio file instead of live mic (requires ffmpeg)",
+    )
     return parser
 
 
@@ -1665,6 +1839,10 @@ def main() -> int:
         list_audio_devices()
         return 0
 
+    if args.file and not os.path.isfile(args.file):
+        LOGGER.error("File not found: %s", args.file)
+        return 1
+
     transcriber = RealtimeTranscriber(
         model_path=args.model,
         language=args.language,
@@ -1677,6 +1855,7 @@ def main() -> int:
         llm_model=args.llm_model,
         device=args.device,
         no_ui=args.no_ui,
+        file_path=args.file,
     )
 
     asyncio.run(transcriber.run())
